@@ -1,0 +1,276 @@
+import asyncio
+import json
+import os
+import platform
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import httpx
+import psutil
+
+from app.config import settings
+
+_last_net = {"rx_bytes": 0, "tx_bytes": 0, "ts": 0.0}
+
+
+def _run_cmd_json(cmd: list[str], timeout: float = 3.0) -> dict | list | None:
+    if not shutil.which(cmd[0]):
+        return None
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode in (0, 4) and proc.stdout.strip():
+            return json.loads(proc.stdout)
+    except Exception:
+        return None
+    return None
+
+
+def get_thermal_metrics() -> dict:
+    """Read CPU package, per-core, motherboard temps and fan RPMs with graceful fallback."""
+    result = {
+        "available": False,
+        "cpu_package_c": None,
+        "cores_c": [],
+        "motherboard_c": None,
+        "fans_rpm": [],
+    }
+
+    # 1. Try lm-sensors (`sensors -j`)
+    data = _run_cmd_json(["sensors", "-j"])
+    if isinstance(data, dict):
+        for chip_name, chip_data in data.items():
+            if not isinstance(chip_data, dict):
+                continue
+            for feat_name, feat_vals in chip_data.items():
+                if not isinstance(feat_vals, dict):
+                    continue
+                for sub_k, sub_v in feat_vals.items():
+                    if not isinstance(sub_v, (int, float)):
+                        continue
+                    lower_feat = feat_name.lower()
+                    if sub_k.endswith("_input") and "temp" in sub_k:
+                        result["available"] = True
+                        if "package" in lower_feat or "tctl" in lower_feat or "tdie" in lower_feat:
+                            result["cpu_package_c"] = round(float(sub_v), 1)
+                        elif "core" in lower_feat:
+                            result["cores_c"].append({"name": feat_name, "temp_c": round(float(sub_v), 1)})
+                        elif result["motherboard_c"] is None and ("systin" in lower_feat or "acpi" in chip_name.lower() or "pch" in lower_feat):
+                            result["motherboard_c"] = round(float(sub_v), 1)
+                    elif sub_k.endswith("_input") and "fan" in sub_k:
+                        result["fans_rpm"].append({"name": feat_name, "rpm": int(sub_v)})
+
+    # 2. Fallback to /sys/class/hwmon if cpu_package_c still None
+    if result["cpu_package_c"] is None and Path("/sys/class/hwmon").exists():
+        for hwmon in Path("/sys/class/hwmon").iterdir():
+            for temp_file in hwmon.glob("temp*_input"):
+                try:
+                    val_c = int(temp_file.read_text().strip()) / 1000.0
+                    if 5.0 < val_c < 130.0:
+                        result["available"] = True
+                        if result["cpu_package_c"] is None or val_c > result["cpu_package_c"]:
+                            result["cpu_package_c"] = round(val_c, 1)
+                except Exception:
+                    continue
+
+    # 3. Fallback to psutil.sensors_temperatures if available
+    if result["cpu_package_c"] is None and hasattr(psutil, "sensors_temperatures"):
+        try:
+            temps = psutil.sensors_temperatures() or {}
+            for _, entries in temps.items():
+                for entry in entries:
+                    if entry.current and 5.0 < entry.current < 130.0:
+                        result["available"] = True
+                        if result["cpu_package_c"] is None or entry.current > result["cpu_package_c"]:
+                            result["cpu_package_c"] = round(float(entry.current), 1)
+        except Exception:
+            pass
+
+    if result["cpu_package_c"] is None and result["cores_c"]:
+        result["cpu_package_c"] = max(c["temp_c"] for c in result["cores_c"])
+
+    return result
+
+
+def get_disk_smart_info() -> list[dict]:
+    """Read SMART health via smartctl -a -j with graceful fallback."""
+    disks: list[dict] = []
+    scan = _run_cmd_json(["smartctl", "--scan-open", "-j"])
+    devices: list[dict] = []
+    if isinstance(scan, dict) and isinstance(scan.get("devices"), list):
+        devices = scan["devices"]
+
+    for dev in devices:
+        dev_name = dev.get("name")
+        if not dev_name:
+            continue
+        cmd = ["smartctl", "-a", "-j"]
+        if dev.get("type"):
+            cmd.extend(["-d", dev["type"]])
+        cmd.append(dev_name)
+        info = _run_cmd_json(cmd, timeout=5.0)
+        if not isinstance(info, dict):
+            continue
+
+        smart_passed = bool(info.get("smart_status", {}).get("passed", True))
+        temp_c = info.get("temperature", {}).get("current")
+        power_on_hours = info.get("power_on_time", {}).get("hours")
+        model = info.get("model_name") or info.get("scsi_model_name") or dev_name
+
+        wearout_pct = None
+        reallocated = 0
+        nvme_log = info.get("nvme_smart_health_information_log")
+        if isinstance(nvme_log, dict):
+            wearout_pct = nvme_log.get("percentage_used")
+            if temp_c is None and nvme_log.get("temperature"):
+                temp_c = nvme_log.get("temperature")
+
+        ata_attrs = info.get("ata_smart_attributes", {}).get("table", [])
+        for attr in ata_attrs:
+            aid = attr.get("id")
+            if aid in (5, 197, 198):
+                reallocated += int(attr.get("raw", {}).get("value", 0))
+            elif aid in (177, 231, 233) and wearout_pct is None:
+                val = attr.get("value")
+                if isinstance(val, int) and 0 <= val <= 100:
+                    wearout_pct = max(0, 100 - val)
+
+        disks.append(
+            {
+                "device": dev_name,
+                "model": model,
+                "temp_c": temp_c,
+                "smart_status": "PASSED" if smart_passed else "FAILED",
+                "wearout_pct": wearout_pct,
+                "power_on_hours": power_on_hours,
+                "bad_sectors": reallocated,
+            }
+        )
+    return disks
+
+
+def get_storage_pools() -> list[dict]:
+    pools = []
+    seen = set()
+    for part in psutil.disk_partitions(all=False):
+        if part.mountpoint in seen:
+            continue
+        if part.fstype in ("squashfs", "tmpfs", "devtmpfs", "overlay"):
+            continue
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+            seen.add(part.mountpoint)
+            pools.append(
+                {
+                    "mount": part.mountpoint,
+                    "device": part.device,
+                    "fstype": part.fstype,
+                    "total_gb": round(usage.total / (1024**3), 2),
+                    "used_gb": round(usage.used / (1024**3), 2),
+                    "percent": round(usage.percent, 1),
+                }
+            )
+        except Exception:
+            continue
+    return pools[:6]
+
+
+def get_network_mbps() -> tuple[float, float]:
+    global _last_net
+    now = time.monotonic()
+    counters = psutil.net_io_counters()
+    rx_bytes = counters.bytes_recv
+    tx_bytes = counters.bytes_sent
+
+    if _last_net["ts"] == 0.0:
+        _last_net = {"rx_bytes": rx_bytes, "tx_bytes": tx_bytes, "ts": now}
+        return 0.0, 0.0
+
+    dt = max(0.1, now - _last_net["ts"])
+    rx_mbps = max(0.0, ((rx_bytes - _last_net["rx_bytes"]) * 8) / (dt * 1_000_000))
+    tx_mbps = max(0.0, ((tx_bytes - _last_net["tx_bytes"]) * 8) / (dt * 1_000_000))
+    _last_net = {"rx_bytes": rx_bytes, "tx_bytes": tx_bytes, "ts": now}
+    return round(rx_mbps, 2), round(tx_mbps, 2)
+
+
+async def ping_host_ms(host: str = "1.1.1.1") -> float | None:
+    is_win = platform.system().lower() == "windows"
+    cmd = ["ping", "-n", "1", "-w", "1000", host] if is_win else ["ping", "-c", "1", "-W", "1", host]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        text = stdout.decode(errors="ignore")
+        for token in text.split():
+            if token.startswith("time=") or token.startswith("time<"):
+                val = token.split("=", 1)[-1].split("<", 1)[-1].replace("ms", "")
+                return round(float(val), 1)
+    except Exception:
+        return None
+    return None
+
+
+def get_critical_services_status() -> list[dict]:
+    services = ["pveproxy", "pvedaemon", "sshd", "cloudflared", "docker", "nut-client"]
+    if platform.system().lower() != "linux" or not shutil.which("systemctl"):
+        return [{"name": s, "status": "standby"} for s in services]
+
+    out = []
+    for svc in services:
+        try:
+            proc = subprocess.run(
+                ["systemctl", "is-active", svc],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            st = proc.stdout.strip() or "inactive"
+            out.append({"name": svc, "status": "active" if st == "active" else "inactive"})
+        except Exception:
+            out.append({"name": svc, "status": "unknown"})
+    return out
+
+
+async def collect_host_snapshot() -> dict:
+    # If standalone host agent is configured, query it first
+    if settings.GARDUX_AGENT_URL:
+        try:
+            headers = {"X-Agent-Key": settings.GARDUX_AGENT_KEY} if settings.GARDUX_AGENT_KEY else {}
+            async with httpx.AsyncClient(timeout=2.5) as client:
+                r = await client.get(f"{settings.GARDUX_AGENT_URL.rstrip('/')}/metrics/host", headers=headers)
+                if r.status_code == 200:
+                    return r.json()
+        except Exception:
+            pass
+
+    cpu_pct = round(psutil.cpu_percent(interval=None), 1)
+    vm = psutil.virtual_memory()
+    swap = psutil.swap_memory()
+    cpu_times = psutil.cpu_times_percent(interval=None)
+    io_delay = round(float(getattr(cpu_times, "iowait", 0.0)), 1)
+    load_avg = list(os.getloadavg()) if hasattr(os, "getloadavg") else [0.0, 0.0, 0.0]
+    rx_mbps, tx_mbps = get_network_mbps()
+    ping_ms = await ping_host_ms("1.1.1.1")
+    thermal = get_thermal_metrics()
+
+    return {
+        "hostname": platform.node(),
+        "os": f"{platform.system()} {platform.release()}",
+        "cpu_percent": cpu_pct,
+        "cpu_cores": psutil.cpu_count(logical=True) or 1,
+        "ram_percent": round(vm.percent, 1),
+        "ram_used_mb": round(vm.used / (1024**2), 1),
+        "ram_total_mb": round(vm.total / (1024**2), 1),
+        "swap_percent": round(swap.percent, 1),
+        "io_delay": io_delay,
+        "load_1m": round(load_avg[0], 2),
+        "uptime_seconds": int(time.time() - psutil.boot_time()),
+        "rx_mbps": rx_mbps,
+        "tx_mbps": tx_mbps,
+        "ping_ms": ping_ms,
+        "storage_pools": get_storage_pools(),
+        "thermal": thermal,
+        "services": get_critical_services_status(),
+    }

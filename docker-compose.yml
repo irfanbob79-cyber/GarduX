@@ -1,0 +1,17 @@
+services:
+  gardux:
+    build: .
+    container_name: gardux
+    restart: unless-stopped
+    ports:
+      - "8440:8440"
+    environment:
+      - GARDUX_PORT=8440
+      - GARDUX_DB_PATH=/app/data/gardux.db
+      - GARDUX_DEMO_MODE=${GARDUX_DEMO_MODE:-false}
+      - APP_SECRET=${APP_SECRET:-}
+    volumes:
+      - ./data:/app/data
+      - /sys/class/hwmon:/sys/class/hwmon:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /etc/cloudflared:/etc/cloudflared:ro

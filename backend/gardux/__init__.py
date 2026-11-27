@@ -1,0 +1,1 @@
+# GarduX CLI compatibility package

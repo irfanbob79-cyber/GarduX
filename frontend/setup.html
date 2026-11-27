@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="id" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GarduX — Setup Wizard</title>
+  <script src="/static/vendor/tailwind.min.js"></script>
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <script src="/static/js/i18n.js"></script>
+  <script src="/static/js/pattern-lock.js"></script>
+  <script defer src="/static/vendor/alpine.min.js"></script>
+</head>
+<body class="min-h-screen flex items-center justify-center p-4" x-data="setupWizard()">
+  <div class="glass-card w-full max-w-2xl p-6 md:p-8">
+    <div class="flex items-center justify-between mb-6">
+      <div>
+        <h1 class="text-2xl font-bold tracking-tight text-sky-400">GarduX</h1>
+        <p class="text-sm text-slate-400" x-text="t('setup_subtitle')"></p>
+      </div>
+      <div class="flex gap-2">
+        <button @click="form.language='id'" :class="form.language==='id' ? 'btn-primary' : 'btn-ghost'" class="text-xs px-3 py-1.5">ID</button>
+        <button @click="form.language='en'" :class="form.language==='en' ? 'btn-primary' : 'btn-ghost'" class="text-xs px-3 py-1.5">EN</button>
+      </div>
+    </div>
+
+    <!-- Stepper -->
+    <div class="grid grid-cols-4 gap-2 mb-6 text-xs">
+      <template x-for="s in [1,2,3,4]" :key="s">
+        <div class="p-2 rounded-lg border text-center font-medium"
+             :class="step===s ? 'border-sky-400 bg-sky-500/15 text-sky-300' : (step>s ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300' : 'border-slate-700/60 text-slate-400')"
+             x-text="t('step_' + s)"></div>
+      </template>
+    </div>
+
+    <!-- Step 1: Language & Pattern -->
+    <div x-show="step === 1" class="space-y-4">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+        <div class="flex flex-col items-center">
+          <p class="text-sm font-medium mb-2 text-center" x-text="patternStage===1 ? t('draw_pattern_1') : (patternConfirmed ? t('pattern_confirmed') : t('draw_pattern_2'))"></p>
+          <svg id="setupPatternSvg" class="pattern-svg w-60 h-60 rounded-xl bg-slate-950/60 border border-slate-800"></svg>
+          <p class="text-xs mt-2 min-h-[18px]" :class="patternError ? 'text-rose-400' : 'text-emerald-400'" x-text="patternMsg"></p>
+          <button type="button" @click="resetSetupPattern()" class="btn-ghost text-xs mt-1">Reset Pattern</button>
+        </div>
+        <div class="space-y-3 text-sm">
+          <div>
+            <label class="block text-slate-400 mb-1">Server / Node Name</label>
+            <input type="text" x-model="form.server_name" class="input-field" placeholder="GarduX-Node" />
+          </div>
+          <div>
+            <label class="block text-slate-400 mb-1">Session TTL (Hours)</label>
+            <select x-model.number="form.session_ttl_hours" class="input-field">
+              <option value="1">1 Hour</option>
+              <option value="24">24 Hours</option>
+              <option value="168">7 Days</option>
+            </select>
+          </div>
+          <label class="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
+            <input type="checkbox" x-model="form.behind_cloudflare" class="rounded" />
+            <span>Behind Cloudflare Tunnel (CF-Connecting-IP)</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <!-- Step 2: Server Mode -->
+    <div x-show="step === 2" class="space-y-4">
+      <div class="grid grid-cols-2 gap-3">
+        <button type="button" @click="form.server_mode='proxmox'"
+                :class="form.server_mode==='proxmox' ? 'border-sky-400 bg-sky-500/15' : 'border-slate-700/60 bg-slate-900/50'"
+                class="p-4 rounded-xl border text-left">
+          <div class="font-semibold text-sky-300">Proxmox VE (Full Mode)</div>
+          <div class="text-xs text-slate-400 mt-1">Monitor host + VM/LXC control + IP mapping</div>
+        </button>
+        <button type="button" @click="form.server_mode='generic'"
+                :class="form.server_mode==='generic' ? 'border-sky-400 bg-sky-500/15' : 'border-slate-700/60 bg-slate-900/50'"
+                class="p-4 rounded-xl border text-left">
+          <div class="font-semibold text-emerald-300">Generic Linux / Docker</div>
+          <div class="text-xs text-slate-400 mt-1">Universal mode for Ubuntu, Debian, VPS, or Docker</div>
+        </button>
+      </div>
+
+      <div x-show="form.server_mode === 'proxmox'" class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Proxmox URL</label>
+          <input type="text" x-model="form.proxmox_url" class="input-field" placeholder="https://192.168.1.10:8006" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Node Name</label>
+          <input type="text" x-model="form.proxmox_node" class="input-field" placeholder="pve" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">API Token ID</label>
+          <input type="text" x-model="form.proxmox_token_id" class="input-field" placeholder="root@pam!gardux" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">API Token Secret</label>
+          <input type="password" x-model="form.proxmox_token_secret" class="input-field" placeholder="xxxxxxxx-xxxx-..." />
+        </div>
+      </div>
+    </div>
+
+    <!-- Step 3: Power & Tariff -->
+    <div x-show="step === 3" class="space-y-4">
+      <div class="grid grid-cols-3 gap-3">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Currency</label>
+          <select x-model="form.currency" @change="onCurrencyChange()" class="input-field">
+            <option value="IDR">IDR (Rp)</option>
+            <option value="USD">USD ($)</option>
+            <option value="EUR">EUR (€)</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Symbol</label>
+          <input type="text" x-model="form.currency_symbol" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Tariff / kWh</label>
+          <input type="number" step="0.01" x-model.number="form.tariff_per_kwh" class="input-field" />
+        </div>
+      </div>
+
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">Power Telemetry Source</label>
+        <select x-model="form.power_source" class="input-field">
+          <option value="estimator">Software CPU Estimator (Universal)</option>
+          <option value="rapl">Hardware Intel RAPL (/sys/class/powercap)</option>
+          <option value="smart_plug">Smart Plug (Tasmota HTTP / MQTT)</option>
+        </select>
+      </div>
+
+      <div x-show="form.power_source === 'estimator'" class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Idle Watt</label>
+          <input type="number" step="0.5" x-model.number="form.idle_watt" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Full Load Watt</label>
+          <input type="number" step="0.5" x-model.number="form.full_load_watt" class="input-field" />
+        </div>
+      </div>
+
+      <div x-show="form.power_source === 'rapl'">
+        <label class="block text-xs text-slate-400 mb-1">Base System Overhead (PSU + Fans + Disks Watt)</label>
+        <input type="number" step="0.5" x-model.number="form.rapl_base_overhead_watt" class="input-field" />
+      </div>
+
+      <div x-show="form.power_source === 'smart_plug'" class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Tasmota HTTP URL</label>
+          <input type="text" x-model="form.tasmota_url" class="input-field" placeholder="http://192.168.1.50/cm?cmnd=Status%208" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">MQTT Host (optional)</label>
+          <input type="text" x-model="form.mqtt_host" class="input-field" placeholder="192.168.1.10" />
+        </div>
+      </div>
+    </div>
+
+    <!-- Step 4: Optional Integrations -->
+    <div x-show="step === 4" class="space-y-4">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Cloudflare API Token (optional)</label>
+          <input type="password" x-model="form.cf_api_token" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Cloudflare Account ID</label>
+          <input type="text" x-model="form.cf_account_id" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Cloudflare Tunnel ID</label>
+          <input type="text" x-model="form.cf_tunnel_id" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Local config.yml Path</label>
+          <input type="text" x-model="form.cf_config_path" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Telegram Bot Token (optional)</label>
+          <input type="password" x-model="form.telegram_bot_token" class="input-field" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Telegram Chat ID</label>
+          <input type="text" x-model="form.telegram_chat_id" class="input-field" />
+        </div>
+      </div>
+      <p class="text-xs text-rose-400" x-show="submitError" x-text="submitError"></p>
+    </div>
+
+    <!-- Footer Navigation -->
+    <div class="flex justify-between mt-6 pt-4 border-t border-slate-800">
+      <button type="button" @click="step--" x-show="step > 1" class="btn-ghost" x-text="t('back')"></button>
+      <div class="ml-auto flex gap-2">
+        <button type="button" x-show="step < 4" @click="step++" :disabled="step === 1 && !patternConfirmed" class="btn-primary" x-text="t('next')"></button>
+        <button type="button" x-show="step === 4" @click="submitSetup()" :disabled="submitting" class="btn-primary" x-text="t('finish_setup')"></button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function setupWizard() {
+      return {
+        step: 1,
+        patternStage: 1,
+        firstPattern: [],
+        patternConfirmed: false,
+        patternMsg: "",
+        patternError: false,
+        submitting: false,
+        submitError: "",
+        lockWidget: null,
+        form: {
+          language: "id",
+          pattern: [],
+          session_ttl_hours: 24,
+          behind_cloudflare: true,
+          server_mode: "generic",
+          server_name: "GarduX-Node",
+          proxmox_url: "",
+          proxmox_node: "pve",
+          proxmox_token_id: "",
+          proxmox_token_secret: "",
+          proxmox_verify_ssl: false,
+          currency: "IDR",
+          currency_symbol: "Rp",
+          tariff_per_kwh: 1444.70,
+          power_source: "estimator",
+          tasmota_url: "",
+          mqtt_host: "",
+          mqtt_port: 1883,
+          mqtt_topic: "",
+          mqtt_json_key: "ENERGY.Power",
+          rapl_base_overhead_watt: 18.0,
+          idle_watt: 25.0,
+          full_load_watt: 95.0,
+          cf_api_token: "",
+          cf_account_id: "",
+          cf_tunnel_id: "",
+          cf_config_path: "/etc/cloudflared/config.yml",
+          telegram_bot_token: "",
+          telegram_chat_id: ""
+        },
+        t(key) {
+          return window.garduxTranslate(this.form.language, key);
+        },
+        async init() {
+          const res = await fetch("/api/setup/status");
+          const data = await res.json();
+          if (data.setup_completed) {
+            window.location.href = "/";
+            return;
+          }
+          const svg = document.getElementById("setupPatternSvg");
+          this.lockWidget = new window.PatternLock(svg, {
+            onTooShort: () => {
+              this.patternError = true;
+              this.patternMsg = this.t("pattern_too_short");
+            },
+            onComplete: (pat) => {
+              if (this.patternStage === 1) {
+                this.firstPattern = pat;
+                this.patternStage = 2;
+                this.patternError = false;
+                this.patternMsg = "";
+                setTimeout(() => this.lockWidget.reset(), 250);
+              } else {
+                if (JSON.stringify(pat) === JSON.stringify(this.firstPattern)) {
+                  this.form.pattern = pat;
+                  this.patternConfirmed = true;
+                  this.patternError = false;
+                  this.patternMsg = this.t("pattern_confirmed");
+                } else {
+                  this.patternError = true;
+                  this.patternMsg = this.t("pattern_mismatch");
+                  this.lockWidget.triggerError();
+                }
+              }
+            }
+          });
+        },
+        resetSetupPattern() {
+          this.patternStage = 1;
+          this.firstPattern = [];
+          this.form.pattern = [];
+          this.patternConfirmed = false;
+          this.patternMsg = "";
+          this.patternError = false;
+          this.lockWidget?.reset();
+        },
+        onCurrencyChange() {
+          if (this.form.currency === "IDR") { this.form.currency_symbol = "Rp"; this.form.tariff_per_kwh = 1444.70; }
+          else if (this.form.currency === "USD") { this.form.currency_symbol = "$"; this.form.tariff_per_kwh = 0.15; }
+          else if (this.form.currency === "EUR") { this.form.currency_symbol = "€"; this.form.tariff_per_kwh = 0.28; }
+        },
+        async submitSetup() {
+          this.submitting = true;
+          this.submitError = "";
+          try {
+            const resp = await fetch("/api/setup/complete", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(this.form)
+            });
+            if (!resp.ok) {
+              const err = await resp.json();
+              this.submitError = err.detail || "Setup failed";
+              return;
+            }
+            window.location.href = "/";
+          } catch (e) {
+            this.submitError = e.message;
+          } finally {
+            this.submitting = false;
+          }
+        }
+      };
+    }
+  </script>
+</body>
+</html>
