@@ -121,6 +121,32 @@ class ProxmoxClient:
 
         return sorted(guests, key=lambda g: g["vmid"])
 
+    async def get_storage_pools(self) -> list[dict]:
+        if settings.GARDUX_DEMO_MODE:
+            return []
+        data = await self._get(f"/nodes/{self.node}/storage") or []
+        pools: list[dict] = []
+        for s in data:
+            if not s.get("enabled", 1):
+                continue
+            total = float(s.get("total", 0) or 0)
+            used = float(s.get("used", 0) or 0)
+            avail = float(s.get("avail", 0) or 0)
+            if total <= 0:
+                continue
+            pools.append(
+                {
+                    "mount": f"pve:{s.get('storage', 'unknown')}",
+                    "device": s.get("content", "pve"),
+                    "fstype": s.get("type", "pve"),
+                    "total_gb": round(total / (1024**3), 2),
+                    "used_gb": round(used / (1024**3), 2),
+                    "free_gb": round(avail / (1024**3), 2),
+                    "percent": round((used / total) * 100.0, 1) if total > 0 else 0.0,
+                }
+            )
+        return pools
+
     async def guest_action(self, guest_type: str, vmid: int, action: str) -> tuple[bool, str]:
         if settings.GARDUX_DEMO_MODE:
             return True, f"Demo: {guest_type}/{vmid} {action} triggered"

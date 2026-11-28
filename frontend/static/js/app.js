@@ -14,8 +14,13 @@ function garduxCockpit() {
     demoMode: false,
 
     host: {
-      cpu_percent: 0, ram_percent: 0, ram_used_mb: 0, ram_total_mb: 0,
-      io_delay: 0, load_1m: 0, uptime_seconds: 0, rx_mbps: 0, tx_mbps: 0,
+      hostname: "-", os: "-", architecture: "-", cpu_model: "-",
+      cpu_percent: 0, cpu_cores: 0, cpu_cores_physical: 0, cpu_freq_mhz: null,
+      ram_percent: 0, ram_used_mb: 0, ram_total_mb: 0, ram_used_gb: 0, ram_total_gb: 0,
+      swap_percent: 0, swap_used_gb: 0, swap_total_gb: 0,
+      io_delay: 0, load_1m: 0, load_5m: 0, load_15m: 0,
+      uptime_seconds: 0, boot_time: "-", processes_count: 0, ip_addresses: [],
+      rx_mbps: 0, tx_mbps: 0,
       ping_ms: null, storage_pools: [], services: [],
       thermal: { available: false, cpu_package_c: null, cores_c: [], motherboard_c: null, fans_rpm: [] }
     },
@@ -33,6 +38,7 @@ function garduxCockpit() {
 
     energySummary: { daily_history: [], projected_30d_kwh: 0, projected_30d_cost: 0 },
     disks: [],
+    blockDevices: [],
     guests: [],
     guestsEnabled: false,
     alerts: [],
@@ -142,7 +148,9 @@ function garduxCockpit() {
           );
         }
         if (disksR.ok) {
-          this.disks = (await disksR.json()).disks || [];
+          const dJson = await disksR.json();
+          this.disks = dJson.disks || [];
+          this.blockDevices = dJson.block_devices || [];
         }
         if (guestsR.ok) {
           const g = await guestsR.json();

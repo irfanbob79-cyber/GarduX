@@ -3,8 +3,10 @@ import json
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -61,20 +63,41 @@ def get_thermal_metrics() -> dict:
                     elif sub_k.endswith("_input") and "fan" in sub_k:
                         result["fans_rpm"].append({"name": feat_name, "rpm": int(sub_v)})
 
-    # 2. Fallback to /sys/class/hwmon if cpu_package_c still None
-    if result["cpu_package_c"] is None and Path("/sys/class/hwmon").exists():
+    # 2. Fallback to /sys/class/hwmon for temps and fans
+    if Path("/sys/class/hwmon").exists():
+        seen_fans = {f["name"] for f in result["fans_rpm"]}
         for hwmon in Path("/sys/class/hwmon").iterdir():
-            for temp_file in hwmon.glob("temp*_input"):
+            chip_label = ""
+            name_file = hwmon / "name"
+            if name_file.exists():
                 try:
-                    val_c = int(temp_file.read_text().strip()) / 1000.0
-                    if 5.0 < val_c < 130.0:
-                        result["available"] = True
-                        if result["cpu_package_c"] is None or val_c > result["cpu_package_c"]:
-                            result["cpu_package_c"] = round(val_c, 1)
+                    chip_label = name_file.read_text().strip()
+                except Exception:
+                    pass
+
+            if result["cpu_package_c"] is None:
+                for temp_file in hwmon.glob("temp*_input"):
+                    try:
+                        val_c = int(temp_file.read_text().strip()) / 1000.0
+                        if 5.0 < val_c < 130.0:
+                            result["available"] = True
+                            if result["cpu_package_c"] is None or val_c > result["cpu_package_c"]:
+                                result["cpu_package_c"] = round(val_c, 1)
+                    except Exception:
+                        continue
+
+            for fan_file in hwmon.glob("fan*_input"):
+                try:
+                    rpm = int(fan_file.read_text().strip())
+                    label_file = hwmon / fan_file.name.replace("_input", "_label")
+                    fan_name = label_file.read_text().strip() if label_file.exists() else f"{chip_label or hwmon.name} {fan_file.stem.replace('_input', '')}"
+                    if fan_name not in seen_fans:
+                        result["fans_rpm"].append({"name": fan_name, "rpm": rpm})
+                        seen_fans.add(fan_name)
                 except Exception:
                     continue
 
-    # 3. Fallback to psutil.sensors_temperatures if available
+    # 3. Fallback to psutil.sensors_temperatures and psutil.sensors_fans
     if result["cpu_package_c"] is None and hasattr(psutil, "sensors_temperatures"):
         try:
             temps = psutil.sensors_temperatures() or {}
@@ -84,6 +107,15 @@ def get_thermal_metrics() -> dict:
                         result["available"] = True
                         if result["cpu_package_c"] is None or entry.current > result["cpu_package_c"]:
                             result["cpu_package_c"] = round(float(entry.current), 1)
+        except Exception:
+            pass
+
+    if not result["fans_rpm"] and hasattr(psutil, "sensors_fans"):
+        try:
+            fans = psutil.sensors_fans() or {}
+            for chip, entries in fans.items():
+                for entry in entries:
+                    result["fans_rpm"].append({"name": entry.label or chip, "rpm": int(entry.current)})
         except Exception:
             pass
 
@@ -150,16 +182,26 @@ def get_disk_smart_info() -> list[dict]:
     return disks
 
 
+PSEUDO_FSTYPES = {
+    "squashfs", "tmpfs", "devtmpfs", "overlay", "proc", "sysfs", "devpts",
+    "cgroup", "cgroup2", "pstore", "securityfs", "debugfs", "tracefs",
+    "hugetlbfs", "mqueue", "rpc_pipefs", "configfs", "efivarfs", "binfmt_misc",
+    "bpf", "nsfs", "autofs", "fuse.lxcfs", "fusectl", "ramfs",
+}
+
+
 def get_storage_pools() -> list[dict]:
     pools = []
     seen = set()
-    for part in psutil.disk_partitions(all=False):
+    for part in psutil.disk_partitions(all=True):
         if part.mountpoint in seen:
             continue
-        if part.fstype in ("squashfs", "tmpfs", "devtmpfs", "overlay"):
+        if part.fstype in PSEUDO_FSTYPES or part.fstype.startswith("fuse.portal"):
             continue
         try:
             usage = psutil.disk_usage(part.mountpoint)
+            if usage.total == 0:
+                continue
             seen.add(part.mountpoint)
             pools.append(
                 {
@@ -168,12 +210,44 @@ def get_storage_pools() -> list[dict]:
                     "fstype": part.fstype,
                     "total_gb": round(usage.total / (1024**3), 2),
                     "used_gb": round(usage.used / (1024**3), 2),
+                    "free_gb": round(usage.free / (1024**3), 2),
                     "percent": round(usage.percent, 1),
                 }
             )
         except Exception:
             continue
-    return pools[:6]
+    return pools
+
+
+def get_block_devices() -> list[dict]:
+    """Read all physical disks and partitions via lsblk -J -b."""
+    data = _run_cmd_json(["lsblk", "-J", "-b", "-o", "NAME,MODEL,SIZE,TYPE,MOUNTPOINT,FSTYPE"])
+    if not isinstance(data, dict):
+        return []
+    devices: list[dict] = []
+
+    def _walk(nodes: list[dict], parent_model: str = "") -> None:
+        for n in nodes:
+            name = n.get("name", "")
+            model = (n.get("model") or parent_model or "").strip()
+            size_bytes = int(n.get("size") or 0)
+            dtype = n.get("type", "")
+            if dtype in ("disk", "part", "lvm", "crypt", "raid"):
+                devices.append(
+                    {
+                        "name": f"/dev/{name}",
+                        "type": dtype,
+                        "model": model or "-",
+                        "size_gb": round(size_bytes / (1024**3), 2),
+                        "fstype": n.get("fstype") or "-",
+                        "mountpoint": n.get("mountpoint") or "-",
+                    }
+                )
+            if isinstance(n.get("children"), list):
+                _walk(n["children"], model)
+
+    _walk(data.get("blockdevices", []))
+    return devices
 
 
 def get_network_mbps() -> tuple[float, float]:
@@ -233,6 +307,32 @@ def get_critical_services_status() -> list[dict]:
     return out
 
 
+def _get_cpu_model() -> str:
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        try:
+            for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.lower().startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+        except Exception:
+            pass
+    return platform.processor() or platform.machine() or "Unknown CPU"
+
+
+def _get_ip_addresses() -> list[dict]:
+    ips: list[dict] = []
+    try:
+        for iface, addrs in psutil.net_if_addrs().items():
+            if iface == "lo" or iface.startswith("veth") or iface.startswith("fw"):
+                continue
+            for a in addrs:
+                if a.family == socket.AF_INET and not a.address.startswith("127."):
+                    ips.append({"interface": iface, "ip": a.address})
+    except Exception:
+        pass
+    return ips
+
+
 async def collect_host_snapshot() -> dict:
     # If standalone host agent is configured, query it first
     if settings.GARDUX_AGENT_URL:
@@ -254,19 +354,34 @@ async def collect_host_snapshot() -> dict:
     rx_mbps, tx_mbps = get_network_mbps()
     ping_ms = await ping_host_ms("1.1.1.1")
     thermal = get_thermal_metrics()
+    boot_ts = psutil.boot_time()
+    freq = psutil.cpu_freq()
 
     return {
         "hostname": platform.node(),
         "os": f"{platform.system()} {platform.release()}",
+        "architecture": platform.machine(),
+        "cpu_model": _get_cpu_model(),
         "cpu_percent": cpu_pct,
         "cpu_cores": psutil.cpu_count(logical=True) or 1,
+        "cpu_cores_physical": psutil.cpu_count(logical=False) or 1,
+        "cpu_freq_mhz": round(freq.current, 0) if freq else None,
         "ram_percent": round(vm.percent, 1),
         "ram_used_mb": round(vm.used / (1024**2), 1),
         "ram_total_mb": round(vm.total / (1024**2), 1),
+        "ram_used_gb": round(vm.used / (1024**3), 2),
+        "ram_total_gb": round(vm.total / (1024**3), 2),
         "swap_percent": round(swap.percent, 1),
+        "swap_used_gb": round(swap.used / (1024**3), 2),
+        "swap_total_gb": round(swap.total / (1024**3), 2),
         "io_delay": io_delay,
         "load_1m": round(load_avg[0], 2),
-        "uptime_seconds": int(time.time() - psutil.boot_time()),
+        "load_5m": round(load_avg[1], 2),
+        "load_15m": round(load_avg[2], 2),
+        "uptime_seconds": int(time.time() - boot_ts),
+        "boot_time": datetime.fromtimestamp(boot_ts).strftime("%Y-%m-%d %H:%M:%S"),
+        "processes_count": len(psutil.pids()),
+        "ip_addresses": _get_ip_addresses(),
         "rx_mbps": rx_mbps,
         "tx_mbps": tx_mbps,
         "ping_ms": ping_ms,

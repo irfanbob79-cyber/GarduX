@@ -97,18 +97,57 @@
             </div>
 
             <div class="glass-card p-4 space-y-2.5">
-              <h3 class="text-sm font-semibold text-slate-300">Storage Pools</h3>
-              <template x-for="pool in host.storage_pools" :key="pool.mount">
-                <div class="text-xs space-y-1">
-                  <div class="flex justify-between">
-                    <span class="text-slate-300 font-mono" x-text="pool.mount"></span>
-                    <span class="text-slate-400" x-text="pool.used_gb + '/' + pool.total_gb + ' GB (' + pool.percent + '%)'"></span>
+              <h3 class="text-sm font-semibold text-slate-300">All Storage Pools</h3>
+              <div class="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+                <template x-for="pool in host.storage_pools" :key="pool.mount">
+                  <div class="text-xs space-y-1">
+                    <div class="flex justify-between gap-2">
+                      <span class="text-slate-300 font-mono truncate" x-text="pool.mount + ' (' + pool.fstype + ')'"></span>
+                      <span class="text-slate-400 whitespace-nowrap" x-text="pool.used_gb + '/' + pool.total_gb + ' GB (' + pool.percent + '%)'"></span>
+                    </div>
+                    <div class="h-2 rounded-full bg-slate-800 overflow-hidden">
+                      <div class="h-full bg-sky-500" :style="`width:${pool.percent}%`"></div>
+                    </div>
                   </div>
-                  <div class="h-2 rounded-full bg-slate-800 overflow-hidden">
-                    <div class="h-full bg-sky-500" :style="`width:${pool.percent}%`"></div>
-                  </div>
-                </div>
-              </template>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Complete Server Identity, Uptime & Fans Card -->
+        <div class="glass-card p-4">
+          <h3 class="text-sm font-semibold text-slate-300 mb-3">Server Information, Uptime & Fans</h3>
+          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
+            <div class="p-2.5 rounded-lg bg-slate-900/70">
+              <div class="text-slate-400">Hostname / OS</div>
+              <div class="font-semibold text-slate-100 mt-0.5 truncate" x-text="host.hostname"></div>
+              <div class="text-slate-400 truncate" x-text="host.os"></div>
+            </div>
+            <div class="p-2.5 rounded-lg bg-slate-900/70">
+              <div class="text-slate-400">CPU Model</div>
+              <div class="font-semibold text-sky-300 mt-0.5 truncate" x-text="host.cpu_model || '-'"></div>
+              <div class="text-slate-400" x-text="(host.cpu_cores_physical || '-') + 'C/' + (host.cpu_cores || '-') + 'T' + (host.cpu_freq_mhz ? ' @ ' + host.cpu_freq_mhz + ' MHz' : '')"></div>
+            </div>
+            <div class="p-2.5 rounded-lg bg-slate-900/70">
+              <div class="text-slate-400">Uptime & Boot</div>
+              <div class="font-semibold text-emerald-400 mt-0.5" x-text="formatUptime(host.uptime_seconds)"></div>
+              <div class="text-slate-400" x-text="'Boot: ' + (host.boot_time || '-')"></div>
+            </div>
+            <div class="p-2.5 rounded-lg bg-slate-900/70">
+              <div class="text-slate-400">RAM / Swap & Load</div>
+              <div class="font-semibold text-slate-100 mt-0.5" x-text="(host.ram_used_gb ?? 0) + '/' + (host.ram_total_gb ?? 0) + ' GB (Swap ' + (host.swap_percent ?? 0) + '%)'"></div>
+              <div class="text-slate-400" x-text="'Load: ' + host.load_1m + ' / ' + (host.load_5m ?? '-') + ' / ' + (host.load_15m ?? '-') + ' • Proc: ' + (host.processes_count ?? '-')"></div>
+            </div>
+            <div class="p-2.5 rounded-lg bg-slate-900/70">
+              <div class="text-slate-400">Fan Speeds & IPs</div>
+              <div class="flex flex-wrap gap-1 mt-0.5">
+                <template x-for="f in (host.thermal?.fans_rpm || [])" :key="f.name">
+                  <span class="badge badge-ok" x-text="f.name + ': ' + f.rpm + ' RPM'"></span>
+                </template>
+                <span x-show="!(host.thermal?.fans_rpm || []).length" class="text-slate-500">No PWM Fan sensor</span>
+              </div>
+              <div class="text-slate-400 mt-1 truncate" x-text="(host.ip_addresses || []).map(i => i.interface + ':' + i.ip).join(', ') || '-'"></div>
             </div>
           </div>
         </div>
@@ -230,8 +269,56 @@
               <template x-for="f in (host.thermal?.fans_rpm || [])" :key="f.name">
                 <span class="badge badge-ok" x-text="f.name + ': ' + f.rpm + ' RPM'"></span>
               </template>
+              <span x-show="!(host.thermal?.fans_rpm || []).length" class="text-slate-500">No fan RPM sensor exposed by hardware</span>
             </div>
           </div>
+        </div>
+
+        <div class="glass-card p-4 overflow-x-auto">
+          <h3 class="text-sm font-semibold text-slate-300 mb-3">All Mounted Filesystems & Proxmox Storage Pools</h3>
+          <table class="w-full text-xs text-left">
+            <thead class="text-slate-400 border-b border-slate-800">
+              <tr>
+                <th class="py-2">Mount / Pool</th><th>Device / Content</th><th>FS / Type</th><th>Used</th><th>Free</th><th>Total</th><th>Usage</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/60">
+              <template x-for="pool in host.storage_pools" :key="pool.mount">
+                <tr>
+                  <td class="py-2 font-mono text-sky-400" x-text="pool.mount"></td>
+                  <td class="font-mono text-slate-300" x-text="pool.device"></td>
+                  <td x-text="pool.fstype"></td>
+                  <td x-text="pool.used_gb + ' GB'"></td>
+                  <td x-text="(pool.free_gb ?? '-') + ' GB'"></td>
+                  <td x-text="pool.total_gb + ' GB'"></td>
+                  <td><span class="badge" :class="pool.percent > 85 ? 'badge-err' : 'badge-ok'" x-text="pool.percent + '%'"></span></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="glass-card p-4 overflow-x-auto" x-show="blockDevices.length > 0">
+          <h3 class="text-sm font-semibold text-slate-300 mb-3">Physical Disks & Partitions (lsblk)</h3>
+          <table class="w-full text-xs text-left">
+            <thead class="text-slate-400 border-b border-slate-800">
+              <tr>
+                <th class="py-2">Device</th><th>Type</th><th>Model</th><th>Size</th><th>FS Type</th><th>Mountpoint</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/60">
+              <template x-for="b in blockDevices" :key="b.name">
+                <tr>
+                  <td class="py-2 font-mono text-sky-400" x-text="b.name"></td>
+                  <td class="uppercase text-slate-400" x-text="b.type"></td>
+                  <td x-text="b.model"></td>
+                  <td x-text="b.size_gb + ' GB'"></td>
+                  <td x-text="b.fstype"></td>
+                  <td class="font-mono" x-text="b.mountpoint"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
         </div>
 
         <div class="glass-card p-4 overflow-x-auto">

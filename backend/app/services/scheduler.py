@@ -44,11 +44,12 @@ class ConnectionManager:
 ws_manager = ConnectionManager()
 _cached_webs: list[dict] = []
 _cached_guests: list[dict] = []
+_cached_pve_storages: list[dict] = []
 _prev_web_online: dict[str, bool] = {}
 
 
 async def build_metrics_payload() -> dict:
-    global _cached_webs, _cached_guests
+    global _cached_webs, _cached_guests, _cached_pve_storages
     async with async_session_factory() as db:
         cfg = await load_settings_map(db)
         if settings.GARDUX_DEMO_MODE:
@@ -57,6 +58,8 @@ async def build_metrics_payload() -> dict:
             _cached_guests = generate_demo_guests()
         else:
             host = await collect_host_snapshot()
+            if _cached_pve_storages:
+                host["storage_pools"] = (host.get("storage_pools") or []) + _cached_pve_storages
 
         watt = await get_current_watt(host["cpu_percent"], cfg)
         tariff = float(cfg.get("tariff_per_kwh", "1444.70"))
@@ -97,7 +100,7 @@ async def build_metrics_payload() -> dict:
 
 
 async def background_scheduler_loop() -> None:
-    global _cached_webs, _cached_guests, _prev_web_online
+    global _cached_webs, _cached_guests, _cached_pve_storages, _prev_web_online
     tick = 0
     while True:
         # 1. Every 2s: Broadcast live metrics to connected WebSocket clients
@@ -129,6 +132,7 @@ async def background_scheduler_loop() -> None:
                             px = await ProxmoxClient.from_db(db)
                             if px:
                                 _cached_guests = await px.get_guests()
+                                _cached_pve_storages = await px.get_storage_pools()
                         except Exception as exc:
                             logger.warning("Proxmox sync error: %s", exc)
 
