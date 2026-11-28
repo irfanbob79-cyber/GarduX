@@ -213,6 +213,26 @@ function garduxCockpit() {
     switchTab(tab) {
       this.activeTab = tab;
       this.$nextTick(() => window.GarduXCharts.resizeAll());
+      if (tab === "energy") {
+        this.refreshEnergySummary();
+      }
+    },
+
+    async refreshEnergySummary() {
+      try {
+        const energyR = await fetch("/api/energy/summary");
+        if (energyR.ok) {
+          this.energySummary = await energyR.json();
+          const days = this.energySummary.daily_history || [];
+          window.GarduXCharts.updateEnergyBarChart(
+            "energyBarChart",
+            days.map((d) => d.date.slice(5)),
+            days.map((d) => d.total_kwh)
+          );
+        }
+      } catch (e) {
+        console.error(e);
+      }
     },
 
     async toggleLanguage() {

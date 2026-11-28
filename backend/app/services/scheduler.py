@@ -1,8 +1,11 @@
 import asyncio
-from datetime import datetime, timezone
+import logging
+from datetime import datetime
 
 from fastapi import WebSocket
 from sqlalchemy import text
+
+logger = logging.getLogger("gardux.scheduler")
 
 from app.collectors.cloudflare_sync import sync_web_services
 from app.collectors.host_hardware import collect_host_snapshot
@@ -60,8 +63,8 @@ async def build_metrics_payload() -> dict:
         currency = cfg.get("currency", "IDR")
         symbol = cfg.get("currency_symbol", "Rp")
 
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        month_prefix = datetime.now(timezone.utc).strftime("%Y-%m")
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        month_prefix = datetime.now().strftime("%Y-%m")
         t_row = (await db.execute(text("SELECT total_kwh, total_cost FROM energy_daily WHERE date_str=:d"), {"d": today_str})).fetchone()
         m_row = (await db.execute(text("SELECT COALESCE(SUM(total_kwh),0), COALESCE(SUM(total_cost),0) FROM energy_daily WHERE date_str LIKE :m"), {"m": f"{month_prefix}%"})).fetchone()
 
@@ -97,25 +100,43 @@ async def background_scheduler_loop() -> None:
     global _cached_webs, _cached_guests, _prev_web_online
     tick = 0
     while True:
+        # 1. Every 2s: Broadcast live metrics to connected WebSocket clients
         try:
-            # 1. Every 2s: Broadcast live metrics to connected WebSocket clients
             if ws_manager.active:
                 payload = await build_metrics_payload()
                 await ws_manager.broadcast(payload)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("WS broadcast error: %s", exc)
 
-            # 2. Every 25s (approx tick % 12 == 0): Cloudflare Tunnel WebSocket keep-alive ping
+        # 2. Every 25s (approx tick % 12 == 0): Cloudflare Tunnel WebSocket keep-alive ping
+        try:
             if tick % 12 == 0 and ws_manager.active:
                 await ws_manager.broadcast({"type": "ping"})
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("WS ping error: %s", exc)
 
-            # 3. Every 30s (tick % 15 == 0): Sync Cloudflare webs + Proxmox guests
-            if tick % 15 == 0:
+        # 3. Every 30s (tick % 15 == 0): Sync Cloudflare webs + Proxmox guests
+        if tick % 15 == 0:
+            try:
                 async with async_session_factory() as db:
                     cfg = await load_settings_map(db)
                     if not settings.GARDUX_DEMO_MODE:
-                        px = await ProxmoxClient.from_db(db)
-                        if px:
-                            _cached_guests = await px.get_guests()
-                        _cached_webs = await sync_web_services(db)
+                        try:
+                            px = await ProxmoxClient.from_db(db)
+                            if px:
+                                _cached_guests = await px.get_guests()
+                        except Exception as exc:
+                            logger.warning("Proxmox sync error: %s", exc)
+
+                        try:
+                            _cached_webs = await sync_web_services(db)
+                        except Exception as exc:
+                            logger.warning("Cloudflare sync error: %s", exc)
+
                         if cfg.get("alert_web_down", "true") == "true":
                             for w in _cached_webs:
                                 h = w["hostname"]
@@ -126,9 +147,14 @@ async def background_scheduler_loop() -> None:
                                         db, "web_down", "critical", f"Service {h} went DOWN (HTTP {w['last_status_code']})"
                                     )
                                 _prev_web_online[h] = is_up
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Sync loop error: %s", exc)
 
-            # 4. Every 60s (tick % 30 == 0): Persist 1-minute energy/metric sample & check thresholds
-            if tick % 30 == 0:
+        # 4. Every 60s (tick % 30 == 0): Persist 1-minute energy/metric sample & check thresholds
+        if tick % 30 == 0:
+            try:
                 async with async_session_factory() as db:
                     cfg = await load_settings_map(db)
                     host = generate_demo_host() if settings.GARDUX_DEMO_MODE else await collect_host_snapshot()
@@ -153,10 +179,10 @@ async def background_scheduler_loop() -> None:
                         await send_alert_with_cooldown(
                             db, "thermal", "warning", f"CPU temperature reached {cpu_temp}°C (threshold {temp_limit}°C)"
                         )
-        except asyncio.CancelledError:
-            break
-        except Exception:
-            pass
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Energy/metric persistence error: %s", exc)
 
         tick += 1
         await asyncio.sleep(2)

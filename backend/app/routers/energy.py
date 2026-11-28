@@ -1,6 +1,6 @@
 import csv
 import io
-from datetime import datetime, timezone
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
@@ -31,7 +31,7 @@ async def record_minute_sample(
     currency: str = "IDR",
 ) -> tuple[float, float]:
     kwh_1m, cost_1m = calculate_minute_energy_and_cost(power_watt, tariff_per_kwh)
-    now = datetime.now(timezone.utc)
+    now = datetime.now()
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     date_str = now.strftime("%Y-%m-%d")
 
@@ -80,8 +80,8 @@ async def energy_summary(db: AsyncSession = Depends(get_db)):
     tariff = float(cfg.get("tariff_per_kwh", "1444.70"))
     power_source = cfg.get("power_source", "estimator")
 
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    month_prefix = datetime.now(timezone.utc).strftime("%Y-%m")
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    month_prefix = datetime.now().strftime("%Y-%m")
 
     today_res = await db.execute(
         text("SELECT total_kwh, total_cost, avg_watt, peak_watt FROM energy_daily WHERE date_str = :d"),
