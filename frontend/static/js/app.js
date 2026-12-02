@@ -36,7 +36,14 @@ function garduxCockpit() {
     historyTemps: [],
     historyWatts: [],
 
-    energySummary: { daily_history: [], projected_30d_kwh: 0, projected_30d_cost: 0 },
+    energySummary: {
+      daily_history: [], weekly_history: [], monthly_history: [],
+      yesterday_kwh: 0, yesterday_cost: 0, week_kwh: 0, week_cost: 0,
+      projected_30d_kwh: 0, projected_30d_cost: 0,
+      filtered_total_kwh: 0, filtered_total_cost: 0
+    },
+    energyViewMode: "daily",
+    energyFilter: { start_date: "", end_date: "" },
     disks: [],
     blockDevices: [],
     guests: [],
@@ -140,12 +147,7 @@ function garduxCockpit() {
         }
         if (energyR.ok) {
           this.energySummary = await energyR.json();
-          const days = this.energySummary.daily_history || [];
-          window.GarduXCharts.updateEnergyBarChart(
-            "energyBarChart",
-            days.map((d) => d.date.slice(5)),
-            days.map((d) => d.total_kwh)
-          );
+          this.updateEnergyChartAndView();
         }
         if (disksR.ok) {
           const dJson = await disksR.json();
@@ -228,19 +230,50 @@ function garduxCockpit() {
 
     async refreshEnergySummary() {
       try {
-        const energyR = await fetch("/api/energy/summary");
+        const params = new URLSearchParams();
+        if (this.energyFilter.start_date) params.set("start_date", this.energyFilter.start_date);
+        if (this.energyFilter.end_date) params.set("end_date", this.energyFilter.end_date);
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const energyR = await fetch(`/api/energy/summary${qs}`);
         if (energyR.ok) {
           this.energySummary = await energyR.json();
-          const days = this.energySummary.daily_history || [];
-          window.GarduXCharts.updateEnergyBarChart(
-            "energyBarChart",
-            days.map((d) => d.date.slice(5)),
-            days.map((d) => d.total_kwh)
-          );
+          this.updateEnergyChartAndView();
         }
       } catch (e) {
         console.error(e);
       }
+    },
+
+    setEnergyViewMode(mode) {
+      this.energyViewMode = mode;
+      this.updateEnergyChartAndView();
+    },
+
+    resetEnergyFilter() {
+      this.energyFilter.start_date = "";
+      this.energyFilter.end_date = "";
+      this.refreshEnergySummary();
+    },
+
+    getEnergyRows() {
+      if (this.energyViewMode === "weekly") return this.energySummary.weekly_history || [];
+      if (this.energyViewMode === "monthly") return this.energySummary.monthly_history || [];
+      return (this.energySummary.daily_history || []).map((d) => ({ ...d, period: d.date }));
+    },
+
+    getEnergyExportUrl() {
+      const params = new URLSearchParams();
+      if (this.energyFilter.start_date) params.set("start_date", this.energyFilter.start_date);
+      if (this.energyFilter.end_date) params.set("end_date", this.energyFilter.end_date);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      return `/api/energy/export.csv${qs}`;
+    },
+
+    updateEnergyChartAndView() {
+      const rows = this.getEnergyRows();
+      const labels = rows.map((r) => this.energyViewMode === "daily" ? (r.period || "").slice(5) : r.period);
+      const vals = rows.map((r) => r.total_kwh);
+      window.GarduXCharts.updateEnergyBarChart("energyBarChart", labels, vals);
     },
 
     async toggleLanguage() {

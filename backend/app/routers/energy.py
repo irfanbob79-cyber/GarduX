@@ -1,6 +1,6 @@
 import csv
 import io
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
@@ -73,15 +73,22 @@ async def record_minute_sample(
 
 
 @router.get("/api/energy/summary")
-async def energy_summary(db: AsyncSession = Depends(get_db)):
+async def energy_summary(
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+):
     cfg = await load_settings_map(db)
     currency = cfg.get("currency", "IDR")
     symbol = cfg.get("currency_symbol", "Rp")
     tariff = float(cfg.get("tariff_per_kwh", "1444.70"))
     power_source = cfg.get("power_source", "estimator")
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    month_prefix = datetime.now().strftime("%Y-%m")
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    yesterday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    week_start_str = (now - timedelta(days=6)).strftime("%Y-%m-%d")
+    month_prefix = now.strftime("%Y-%m")
 
     today_res = await db.execute(
         text("SELECT total_kwh, total_cost, avg_watt, peak_watt FROM energy_daily WHERE date_str = :d"),
@@ -91,6 +98,22 @@ async def energy_summary(db: AsyncSession = Depends(get_db)):
     today_kwh = float(today_row[0]) if today_row else 0.0
     today_cost = float(today_row[1]) if today_row else 0.0
     avg_watt = float(today_row[2]) if today_row else float(cfg.get("idle_watt", "25.0"))
+
+    yest_res = await db.execute(
+        text("SELECT total_kwh, total_cost FROM energy_daily WHERE date_str = :d"),
+        {"d": yesterday_str},
+    )
+    yest_row = yest_res.fetchone()
+    yesterday_kwh = float(yest_row[0]) if yest_row else 0.0
+    yesterday_cost = float(yest_row[1]) if yest_row else 0.0
+
+    week_res = await db.execute(
+        text("SELECT COALESCE(SUM(total_kwh), 0), COALESCE(SUM(total_cost), 0) FROM energy_daily WHERE date_str >= :ws AND date_str <= :td"),
+        {"ws": week_start_str, "td": today_str},
+    )
+    week_row = week_res.fetchone()
+    week_kwh = float(week_row[0]) if week_row else 0.0
+    week_cost = float(week_row[1]) if week_row else 0.0
 
     month_res = await db.execute(
         text("SELECT COALESCE(SUM(total_kwh), 0), COALESCE(SUM(total_cost), 0) FROM energy_daily WHERE date_str LIKE :m"),
@@ -104,12 +127,43 @@ async def energy_summary(db: AsyncSession = Depends(get_db)):
     proj_30d_kwh = (avg_watt * 24.0 * 30.0) / 1000.0
     proj_30d_cost = proj_30d_kwh * tariff
 
-    daily_res = await db.execute(
-        text(
-            "SELECT date_str, avg_watt, peak_watt, total_kwh, total_cost, currency "
-            "FROM energy_daily ORDER BY date_str DESC LIMIT 30"
+    # Daily history (filtered by start_date/end_date if provided, else last 30 days)
+    if start_date and end_date:
+        daily_res = await db.execute(
+            text(
+                "SELECT date_str, avg_watt, peak_watt, total_kwh, total_cost, currency "
+                "FROM energy_daily WHERE date_str >= :sd AND date_str <= :ed ORDER BY date_str ASC"
+            ),
+            {"sd": start_date, "ed": end_date},
         )
-    )
+        daily_rows = daily_res.fetchall()
+    elif start_date:
+        daily_res = await db.execute(
+            text(
+                "SELECT date_str, avg_watt, peak_watt, total_kwh, total_cost, currency "
+                "FROM energy_daily WHERE date_str >= :sd ORDER BY date_str ASC"
+            ),
+            {"sd": start_date},
+        )
+        daily_rows = daily_res.fetchall()
+    elif end_date:
+        daily_res = await db.execute(
+            text(
+                "SELECT date_str, avg_watt, peak_watt, total_kwh, total_cost, currency "
+                "FROM energy_daily WHERE date_str <= :ed ORDER BY date_str ASC"
+            ),
+            {"ed": end_date},
+        )
+        daily_rows = daily_res.fetchall()
+    else:
+        daily_res = await db.execute(
+            text(
+                "SELECT date_str, avg_watt, peak_watt, total_kwh, total_cost, currency "
+                "FROM energy_daily ORDER BY date_str DESC LIMIT 30"
+            )
+        )
+        daily_rows = list(reversed(daily_res.fetchall()))
+
     daily_history = [
         {
             "date": r[0],
@@ -119,8 +173,59 @@ async def energy_summary(db: AsyncSession = Depends(get_db)):
             "total_cost": round(float(r[4]), 2),
             "currency": r[5],
         }
-        for r in reversed(daily_res.fetchall())
+        for r in daily_rows
     ]
+
+    # Weekly aggregation (last 12 weeks or within date filter)
+    weekly_res = await db.execute(
+        text(
+            "SELECT strftime('%Y-W%W', date_str) as wk, AVG(avg_watt), MAX(peak_watt), "
+            "SUM(total_kwh), SUM(total_cost), MAX(currency), MIN(date_str), MAX(date_str) "
+            "FROM energy_daily "
+            + ("WHERE date_str >= :sd " if start_date else "")
+            + ("AND date_str <= :ed " if (start_date and end_date) else ("WHERE date_str <= :ed " if end_date else ""))
+            + "GROUP BY wk ORDER BY wk DESC LIMIT 12"
+        ),
+        {k: v for k, v in (("sd", start_date), ("ed", end_date)) if v},
+    )
+    weekly_history = [
+        {
+            "period": f"{r[0]} ({r[6][5:]}..{r[7][5:]})",
+            "avg_watt": round(float(r[1] or 0), 1),
+            "peak_watt": round(float(r[2] or 0), 1),
+            "total_kwh": round(float(r[3] or 0), 4),
+            "total_cost": round(float(r[4] or 0), 2),
+            "currency": r[5] or currency,
+        }
+        for r in reversed(weekly_res.fetchall())
+    ]
+
+    # Monthly aggregation (last 12 months or within date filter)
+    monthly_res = await db.execute(
+        text(
+            "SELECT strftime('%Y-%m', date_str) as mo, AVG(avg_watt), MAX(peak_watt), "
+            "SUM(total_kwh), SUM(total_cost), MAX(currency) "
+            "FROM energy_daily "
+            + ("WHERE date_str >= :sd " if start_date else "")
+            + ("AND date_str <= :ed " if (start_date and end_date) else ("WHERE date_str <= :ed " if end_date else ""))
+            + "GROUP BY mo ORDER BY mo DESC LIMIT 12"
+        ),
+        {k: v for k, v in (("sd", start_date), ("ed", end_date)) if v},
+    )
+    monthly_history = [
+        {
+            "period": r[0],
+            "avg_watt": round(float(r[1] or 0), 1),
+            "peak_watt": round(float(r[2] or 0), 1),
+            "total_kwh": round(float(r[3] or 0), 4),
+            "total_cost": round(float(r[4] or 0), 2),
+            "currency": r[5] or currency,
+        }
+        for r in reversed(monthly_res.fetchall())
+    ]
+
+    filtered_total_kwh = round(sum(d["total_kwh"] for d in daily_history), 4)
+    filtered_total_cost = round(sum(d["total_cost"] for d in daily_history), 2)
 
     return {
         "currency": currency,
@@ -129,18 +234,41 @@ async def energy_summary(db: AsyncSession = Depends(get_db)):
         "power_source": power_source,
         "today_kwh": round(today_kwh, 4),
         "today_cost": round(today_cost, 2),
+        "yesterday_kwh": round(yesterday_kwh, 4),
+        "yesterday_cost": round(yesterday_cost, 2),
+        "week_kwh": round(week_kwh, 4),
+        "week_cost": round(week_cost, 2),
         "month_kwh": round(month_kwh, 4),
         "month_cost": round(month_cost, 2),
         "projected_30d_kwh": round(proj_30d_kwh, 2),
         "projected_30d_cost": round(proj_30d_cost, 2),
+        "filtered_total_kwh": filtered_total_kwh,
+        "filtered_total_cost": filtered_total_cost,
         "daily_history": daily_history,
+        "weekly_history": weekly_history,
+        "monthly_history": monthly_history,
     }
 
 
 @router.get("/api/energy/export.csv")
-async def export_energy_csv(db: AsyncSession = Depends(get_db)):
+async def export_energy_csv(
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    where_clauses = []
+    params = {}
+    if start_date:
+        where_clauses.append("date_str >= :sd")
+        params["sd"] = start_date
+    if end_date:
+        where_clauses.append("date_str <= :ed")
+        params["ed"] = end_date
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
     res = await db.execute(
-        text("SELECT date_str, avg_watt, peak_watt, total_kwh, total_cost, currency FROM energy_daily ORDER BY date_str DESC")
+        text(f"SELECT date_str, avg_watt, peak_watt, total_kwh, total_cost, currency FROM energy_daily {where_sql} ORDER BY date_str DESC"),
+        params,
     )
     buf = io.StringIO()
     writer = csv.writer(buf)

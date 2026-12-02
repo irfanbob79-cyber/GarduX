@@ -195,33 +195,70 @@
 
       <!-- TAB 3: ENERGY & BILLING -->
       <section x-show="activeTab === 'energy'" class="space-y-5">
-        <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           <div class="glass-card p-4">
             <div class="text-xs text-slate-400" x-text="t('power_now')"></div>
-            <div class="text-2xl font-bold text-sky-400 mt-1" x-text="power.current_watt + ' W'"></div>
+            <div class="text-xl font-bold text-sky-400 mt-1" x-text="power.current_watt + ' W'"></div>
           </div>
           <div class="glass-card p-4">
             <div class="text-xs text-slate-400" x-text="t('today_energy')"></div>
-            <div class="text-xl font-bold text-emerald-400 mt-1" x-text="formatMoney(power.today_cost)"></div>
+            <div class="text-lg font-bold text-emerald-400 mt-1" x-text="formatMoney(power.today_cost)"></div>
             <div class="text-xs text-slate-400" x-text="power.today_kwh + ' kWh'"></div>
           </div>
           <div class="glass-card p-4">
+            <div class="text-xs text-slate-400" x-text="t('yesterday_energy')"></div>
+            <div class="text-lg font-bold text-emerald-300 mt-1" x-text="formatMoney(energySummary.yesterday_cost)"></div>
+            <div class="text-xs text-slate-400" x-text="(energySummary.yesterday_kwh || 0) + ' kWh'"></div>
+          </div>
+          <div class="glass-card p-4">
+            <div class="text-xs text-slate-400" x-text="t('week_energy')"></div>
+            <div class="text-lg font-bold text-sky-300 mt-1" x-text="formatMoney(energySummary.week_cost)"></div>
+            <div class="text-xs text-slate-400" x-text="(energySummary.week_kwh || 0) + ' kWh'"></div>
+          </div>
+          <div class="glass-card p-4">
             <div class="text-xs text-slate-400" x-text="t('month_energy')"></div>
-            <div class="text-xl font-bold text-emerald-400 mt-1" x-text="formatMoney(power.month_cost)"></div>
+            <div class="text-lg font-bold text-emerald-400 mt-1" x-text="formatMoney(power.month_cost)"></div>
             <div class="text-xs text-slate-400" x-text="power.month_kwh + ' kWh'"></div>
           </div>
           <div class="glass-card p-4">
             <div class="text-xs text-slate-400" x-text="t('projected_30d')"></div>
-            <div class="text-xl font-bold text-amber-400 mt-1" x-text="formatMoney(energySummary.projected_30d_cost)"></div>
+            <div class="text-lg font-bold text-amber-400 mt-1" x-text="formatMoney(energySummary.projected_30d_cost)"></div>
             <div class="text-xs text-slate-400" x-text="(energySummary.projected_30d_kwh || 0) + ' kWh'"></div>
+          </div>
+        </div>
+
+        <!-- Filter Tanggal & Mode Tampilan -->
+        <div class="glass-card p-4 flex flex-wrap items-end justify-between gap-3 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <button @click="setEnergyViewMode('daily')" :class="energyViewMode==='daily' ? 'btn-primary' : 'btn-ghost'" class="text-xs px-3 py-1.5">Harian</button>
+            <button @click="setEnergyViewMode('weekly')" :class="energyViewMode==='weekly' ? 'btn-primary' : 'btn-ghost'" class="text-xs px-3 py-1.5">Mingguan</button>
+            <button @click="setEnergyViewMode('monthly')" :class="energyViewMode==='monthly' ? 'btn-primary' : 'btn-ghost'" class="text-xs px-3 py-1.5">Bulanan</button>
+          </div>
+
+          <div class="flex flex-wrap items-end gap-2">
+            <div>
+              <label class="block text-slate-400 mb-1">Dari Tanggal</label>
+              <input type="date" x-model="energyFilter.start_date" class="input-field py-1.5 text-xs" />
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">Sampai Tanggal</label>
+              <input type="date" x-model="energyFilter.end_date" class="input-field py-1.5 text-xs" />
+            </div>
+            <button @click="refreshEnergySummary()" class="btn-primary text-xs py-1.5">Terapkan</button>
+            <button @click="resetEnergyFilter()" class="btn-ghost text-xs py-1.5">Reset</button>
+          </div>
+
+          <div class="text-right">
+            <div class="text-slate-400">Total Periode Terpilih</div>
+            <div class="font-bold text-emerald-400 text-sm" x-text="formatMoney(energySummary.filtered_total_cost) + ' (' + (energySummary.filtered_total_kwh || 0) + ' kWh)'"></div>
           </div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div class="glass-card p-4 lg:col-span-2">
             <div class="flex items-center justify-between mb-2">
-              <h3 class="text-sm font-semibold text-slate-300">30-Day Daily Energy (kWh)</h3>
-              <a href="/api/energy/export.csv" class="btn-ghost text-xs" x-text="t('export_csv')"></a>
+              <h3 class="text-sm font-semibold text-slate-300" x-text="energyViewMode==='daily' ? 'Grafik Pemakaian Harian (kWh)' : (energyViewMode==='weekly' ? 'Grafik Pemakaian Mingguan (kWh)' : 'Grafik Pemakaian Bulanan (kWh)')"></h3>
+              <a :href="getEnergyExportUrl()" class="btn-ghost text-xs" x-text="t('export_csv')"></a>
             </div>
             <div id="energyBarChart" class="h-64 w-full"></div>
           </div>
@@ -245,6 +282,32 @@
             </div>
             <button @click="saveSettings(['tariff_per_kwh','currency_symbol','power_source'])" class="btn-primary w-full" x-text="t('save_settings')"></button>
           </div>
+        </div>
+
+        <!-- Tabel Riwayat Pemakaian -->
+        <div class="glass-card p-4 overflow-x-auto">
+          <h3 class="text-sm font-semibold text-slate-300 mb-3">Riwayat Pemakaian Listrik</h3>
+          <table class="w-full text-xs text-left">
+            <thead class="text-slate-400 border-b border-slate-800">
+              <tr>
+                <th class="py-2">Tanggal / Periode</th><th>Avg Watt</th><th>Peak Watt</th><th>Total kWh</th><th>Total Biaya</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/60">
+              <template x-for="row in [...getEnergyRows()].reverse()" :key="row.period">
+                <tr>
+                  <td class="py-2 font-mono text-sky-400" x-text="row.period"></td>
+                  <td x-text="row.avg_watt + ' W'"></td>
+                  <td x-text="row.peak_watt + ' W'"></td>
+                  <td x-text="row.total_kwh + ' kWh'"></td>
+                  <td class="font-semibold text-emerald-400" x-text="formatMoney(row.total_cost)"></td>
+                </tr>
+              </template>
+              <tr x-show="getEnergyRows().length === 0">
+                <td colspan="5" class="py-4 text-center text-slate-500">Belum ada data pada rentang tanggal ini.</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
 

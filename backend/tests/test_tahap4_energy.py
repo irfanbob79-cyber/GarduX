@@ -66,7 +66,16 @@ async def test_tahap4_energy_calculation_and_persistence():
         s = summary.json()
         assert s["today_kwh"] >= 0.001
         assert s["today_cost"] >= 1.44
+        assert "yesterday_kwh" in s
+        assert "week_kwh" in s
+        assert "weekly_history" in s
+        assert "monthly_history" in s
         assert len(s["daily_history"]) >= 1
+
+        # Date range filter returns empty when outside range
+        filtered = await client.get("/api/energy/summary?start_date=2020-01-01&end_date=2020-01-02")
+        assert filtered.status_code == 200
+        assert filtered.json()["daily_history"] == []
 
         csv_resp = await client.get("/api/energy/export.csv")
         assert csv_resp.status_code == 200
