@@ -332,7 +332,26 @@
               <template x-for="f in (host.thermal?.fans_rpm || [])" :key="f.name">
                 <span class="badge badge-ok" x-text="f.name + ': ' + f.rpm + ' RPM'"></span>
               </template>
-              <span x-show="!(host.thermal?.fans_rpm || []).length" class="text-slate-500">No fan RPM sensor exposed by hardware</span>
+              <span x-show="!(host.thermal?.fans_rpm || []).length" class="text-slate-500">No active fan RPM sensor</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4" x-show="(host.thermal?.other_temps || []).length || (host.thermal?.voltages || []).length">
+          <div class="glass-card p-4" x-show="(host.thermal?.other_temps || []).length">
+            <div class="text-xs text-slate-400 mb-2">Board & ACPI Sensors</div>
+            <div class="flex flex-wrap gap-2 text-xs">
+              <template x-for="ot in (host.thermal?.other_temps || [])" :key="ot.name">
+                <span class="badge badge-warn" x-text="ot.name + ': ' + ot.temp_c + '°C'"></span>
+              </template>
+            </div>
+          </div>
+          <div class="glass-card p-4" x-show="(host.thermal?.voltages || []).length">
+            <div class="text-xs text-slate-400 mb-2">System Voltages</div>
+            <div class="flex flex-wrap gap-2 text-xs">
+              <template x-for="v in (host.thermal?.voltages || [])" :key="v.name">
+                <span class="badge badge-info" x-text="v.name + ': ' + v.volts + ' V'"></span>
+              </template>
             </div>
           </div>
         </div>

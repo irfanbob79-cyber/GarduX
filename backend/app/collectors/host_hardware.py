@@ -29,14 +29,21 @@ def _run_cmd_json(cmd: list[str], timeout: float = 3.0) -> dict | list | None:
     return None
 
 
+def _is_valid_temp(val: float) -> bool:
+    """Filter out disconnected/invalid sensor readings such as -128C or >= 120C."""
+    return 1.0 <= val < 120.0
+
+
 def get_thermal_metrics() -> dict:
-    """Read CPU package, per-core, motherboard temps and fan RPMs with graceful fallback."""
+    """Read CPU package, per-core, motherboard temps, fan RPMs, and voltages with graceful fallback."""
     result = {
         "available": False,
         "cpu_package_c": None,
         "cores_c": [],
         "motherboard_c": None,
+        "other_temps": [],
         "fans_rpm": [],
+        "voltages": [],
     }
 
     # 1. Try lm-sensors (`sensors -j`)
@@ -45,23 +52,40 @@ def get_thermal_metrics() -> dict:
         for chip_name, chip_data in data.items():
             if not isinstance(chip_data, dict):
                 continue
+            chip_lower = chip_name.lower()
             for feat_name, feat_vals in chip_data.items():
                 if not isinstance(feat_vals, dict):
+                    continue
+                lower_feat = feat_name.lower()
+                # Ignore intrusion / alarm features
+                if "intrusion" in lower_feat or "alarm" in lower_feat:
                     continue
                 for sub_k, sub_v in feat_vals.items():
                     if not isinstance(sub_v, (int, float)):
                         continue
-                    lower_feat = feat_name.lower()
                     if sub_k.endswith("_input") and "temp" in sub_k:
+                        val_c = round(float(sub_v), 1)
+                        if not _is_valid_temp(val_c):
+                            continue
                         result["available"] = True
                         if "package" in lower_feat or "tctl" in lower_feat or "tdie" in lower_feat:
-                            result["cpu_package_c"] = round(float(sub_v), 1)
+                            result["cpu_package_c"] = val_c
                         elif "core" in lower_feat:
-                            result["cores_c"].append({"name": feat_name, "temp_c": round(float(sub_v), 1)})
-                        elif result["motherboard_c"] is None and ("systin" in lower_feat or "acpi" in chip_name.lower() or "pch" in lower_feat):
-                            result["motherboard_c"] = round(float(sub_v), 1)
+                            result["cores_c"].append({"name": feat_name, "temp_c": val_c})
+                        else:
+                            if result["motherboard_c"] is None and (
+                                "systin" in lower_feat or "acpitz" in chip_lower or "pch" in lower_feat or "it86" in chip_lower
+                            ):
+                                result["motherboard_c"] = val_c
+                            short_chip = chip_name.split("-")[0]
+                            result["other_temps"].append({"name": f"{short_chip} {feat_name}", "temp_c": val_c})
                     elif sub_k.endswith("_input") and "fan" in sub_k:
-                        result["fans_rpm"].append({"name": feat_name, "rpm": int(sub_v)})
+                        rpm = int(sub_v)
+                        if rpm > 0:
+                            short_chip = chip_name.split("-")[0]
+                            result["fans_rpm"].append({"name": f"{short_chip} {feat_name}", "rpm": rpm})
+                    elif sub_k.endswith("_input") and (sub_k.startswith("in") or "3vsb" in lower_feat or "vbat" in lower_feat):
+                        result["voltages"].append({"name": feat_name, "volts": round(float(sub_v), 3)})
 
     # 2. Fallback to /sys/class/hwmon for temps and fans
     if Path("/sys/class/hwmon").exists():
@@ -79,23 +103,26 @@ def get_thermal_metrics() -> dict:
                 for temp_file in hwmon.glob("temp*_input"):
                     try:
                         val_c = int(temp_file.read_text().strip()) / 1000.0
-                        if 5.0 < val_c < 130.0:
+                        if _is_valid_temp(val_c):
                             result["available"] = True
                             if result["cpu_package_c"] is None or val_c > result["cpu_package_c"]:
                                 result["cpu_package_c"] = round(val_c, 1)
                     except Exception:
                         continue
 
-            for fan_file in hwmon.glob("fan*_input"):
-                try:
-                    rpm = int(fan_file.read_text().strip())
-                    label_file = hwmon / fan_file.name.replace("_input", "_label")
-                    fan_name = label_file.read_text().strip() if label_file.exists() else f"{chip_label or hwmon.name} {fan_file.stem.replace('_input', '')}"
-                    if fan_name not in seen_fans:
-                        result["fans_rpm"].append({"name": fan_name, "rpm": rpm})
-                        seen_fans.add(fan_name)
-                except Exception:
-                    continue
+            if not result["fans_rpm"]:
+                for fan_file in hwmon.glob("fan*_input"):
+                    try:
+                        rpm = int(fan_file.read_text().strip())
+                        if rpm <= 0:
+                            continue
+                        label_file = hwmon / fan_file.name.replace("_input", "_label")
+                        fan_name = label_file.read_text().strip() if label_file.exists() else f"{chip_label or hwmon.name} {fan_file.stem.replace('_input', '')}"
+                        if fan_name not in seen_fans:
+                            result["fans_rpm"].append({"name": fan_name, "rpm": rpm})
+                            seen_fans.add(fan_name)
+                    except Exception:
+                        continue
 
     # 3. Fallback to psutil.sensors_temperatures and psutil.sensors_fans
     if result["cpu_package_c"] is None and hasattr(psutil, "sensors_temperatures"):
@@ -103,7 +130,7 @@ def get_thermal_metrics() -> dict:
             temps = psutil.sensors_temperatures() or {}
             for _, entries in temps.items():
                 for entry in entries:
-                    if entry.current and 5.0 < entry.current < 130.0:
+                    if entry.current and _is_valid_temp(float(entry.current)):
                         result["available"] = True
                         if result["cpu_package_c"] is None or entry.current > result["cpu_package_c"]:
                             result["cpu_package_c"] = round(float(entry.current), 1)
@@ -115,7 +142,8 @@ def get_thermal_metrics() -> dict:
             fans = psutil.sensors_fans() or {}
             for chip, entries in fans.items():
                 for entry in entries:
-                    result["fans_rpm"].append({"name": entry.label or chip, "rpm": int(entry.current)})
+                    if int(entry.current) > 0:
+                        result["fans_rpm"].append({"name": entry.label or chip, "rpm": int(entry.current)})
         except Exception:
             pass
 
